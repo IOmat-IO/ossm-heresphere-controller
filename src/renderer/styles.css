@@ -110,3 +110,6 @@ dialog::backdrop { background: rgba(0,0,0,.72); }
 @media (max-width: 620px) {
   .about-heading { flex-direction: column; }
 }
+.pause-checks { margin-top: 12px; }
+.compact-sliders { grid-template-columns: minmax(260px, 420px); max-width: 440px; }
+input[type="range"]:disabled { opacity: .45; }

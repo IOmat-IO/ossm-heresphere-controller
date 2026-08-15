@@ -8,15 +8,17 @@ export class StabilizedHereSphereClock {
     softGain = 0.15,
     maxCorrectionMs = 20,
     seekConfirmMs = 800,
-    immediateSeekMs = 2000,
-    seekCandidateWindowMs = 1500
+    seekCandidateWindowMs = 1500,
+    seekCoherenceMs = 500,
+    requiredSessionSamples = 2
   } = {}) {
     this.softDeadbandMs = softDeadbandMs;
     this.softGain = softGain;
     this.maxCorrectionMs = maxCorrectionMs;
     this.seekConfirmMs = seekConfirmMs;
-    this.immediateSeekMs = immediateSeekMs;
     this.seekCandidateWindowMs = seekCandidateWindowMs;
+    this.seekCoherenceMs = seekCoherenceMs;
+    this.requiredSessionSamples = Math.max(1, Math.round(requiredSessionSamples));
     this.reset();
   }
 
@@ -31,10 +33,12 @@ export class StabilizedHereSphereClock {
     this.lastErrorMs = 0;
     this.lastCorrectionMs = 0;
     this.seekCandidate = null;
+    this.sessionSamples = 0;
+    this.ready = false;
   }
 
   hardAnchor(seconds, now, state, speed) {
-    this.anchorSeconds = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+    this.anchorSeconds = seconds;
     this.anchorPerf = now;
     this.playerState = state;
     this.playbackSpeed = speed;
@@ -55,34 +59,87 @@ export class StabilizedHereSphereClock {
     return Boolean(this.timestamp) && this.playerState === 0;
   }
 
+  isReady() {
+    return Boolean(this.timestamp) && this.ready;
+  }
+
   speed() {
     return this.playbackSpeed || 1;
   }
 
+  invalidResult(reason) {
+    return {
+      accepted: false,
+      invalid: true,
+      reason,
+      ready: this.ready,
+      becameReady: false,
+      priming: !this.ready,
+      videoChanged: false,
+      stateChanged: false,
+      speedChanged: false,
+      seekDetected: false,
+      seekCandidate: false,
+      candidateRejected: false,
+      hardAnchor: false,
+      errorMs: 0,
+      correctionMs: 0
+    };
+  }
+
+  acceptSample(timestamp, videoKey, perfNow, { resetPriming = false } = {}) {
+    const wasReady = this.ready;
+    this.timestamp = timestamp;
+    this.videoKey = videoKey;
+    this.lastReceivedPerf = perfNow;
+    if (resetPriming) {
+      this.sessionSamples = 1;
+      this.ready = this.requiredSessionSamples <= 1;
+    } else {
+      this.sessionSamples = Math.min(this.requiredSessionSamples, this.sessionSamples + 1);
+      this.ready = this.sessionSamples >= this.requiredSessionSamples;
+    }
+    return {
+      ready: this.ready,
+      becameReady: !wasReady && this.ready,
+      priming: !this.ready
+    };
+  }
+
   update(timestamp, videoKey = '', perfNow = performance.now()) {
+    if (!timestamp || typeof timestamp !== 'object' || Array.isArray(timestamp)) {
+      return this.invalidResult('timestamp-object');
+    }
+
+    if (timestamp.currentTime === null || timestamp.currentTime === '') return this.invalidResult('currentTime');
+    if (timestamp.playerState === null || timestamp.playerState === '') return this.invalidResult('playerState');
+    if (timestamp.playbackSpeed === null || timestamp.playbackSpeed === '') return this.invalidResult('playbackSpeed');
+    const reportedSeconds = Number(timestamp.currentTime);
+    const state = Number(timestamp.playerState);
+    const speedValue = Number(timestamp.playbackSpeed);
+    if (!Number.isFinite(reportedSeconds) || reportedSeconds < 0) return this.invalidResult('currentTime');
+    if (!Number.isFinite(state)) return this.invalidResult('playerState');
+    if (!Number.isFinite(speedValue) || speedValue <= 0) return this.invalidResult('playbackSpeed');
+
+    const safeSeconds = reportedSeconds;
+    const safeState = state;
+    const safeSpeed = speedValue;
+    const nextVideoKey = String(videoKey || '');
     const previous = this.timestamp;
     const previousEstimate = previous ? this.nowAt(perfNow) : null;
-    const reportedSeconds = Number(timestamp?.currentTime);
-    const state = Number(timestamp?.playerState);
-    const speedValue = Number(timestamp?.playbackSpeed);
-    const safeSeconds = Number.isFinite(reportedSeconds) ? Math.max(0, reportedSeconds) : 0;
-    const safeState = Number.isFinite(state) ? state : 1;
-    const safeSpeed = Number.isFinite(speedValue) && speedValue > 0 ? speedValue : 1;
-    const nextVideoKey = String(videoKey || '');
     const videoChanged = Boolean(previous) && nextVideoKey !== this.videoKey;
     const stateChanged = Boolean(previous) && safeState !== this.playerState;
     const speedChanged = Boolean(previous) && Math.abs(safeSpeed - this.playbackSpeed) > 0.0001;
-
-    this.timestamp = timestamp;
-    this.videoKey = nextVideoKey;
-    this.lastReceivedPerf = perfNow;
     this.lastCorrectionMs = 0;
 
-    if (!previous || videoChanged || stateChanged || speedChanged || safeState !== 0 || previousEstimate === null) {
+    if (!previous || videoChanged || previousEstimate === null) {
       const errorMs = previousEstimate === null ? 0 : (safeSeconds - previousEstimate) * 1000;
       this.lastErrorMs = errorMs;
       this.hardAnchor(safeSeconds, perfNow, safeState, safeSpeed);
+      const readiness = this.acceptSample(timestamp, nextVideoKey, perfNow, { resetPriming: true });
       return {
+        accepted: true,
+        invalid: false,
         previous,
         previousEstimate,
         videoChanged,
@@ -90,9 +147,11 @@ export class StabilizedHereSphereClock {
         speedChanged,
         seekDetected: false,
         seekCandidate: false,
+        candidateRejected: false,
         hardAnchor: true,
         errorMs,
-        correctionMs: 0
+        correctionMs: 0,
+        ...readiness
       };
     }
 
@@ -100,65 +159,104 @@ export class StabilizedHereSphereClock {
     const absErrorMs = Math.abs(errorMs);
     this.lastErrorMs = errorMs;
 
-    let seekDetected = false;
-    if (absErrorMs >= this.immediateSeekMs) {
-      seekDetected = true;
-    } else if (absErrorMs >= this.seekConfirmMs) {
-      const direction = Math.sign(errorMs) || 1;
+    if (absErrorMs >= this.seekConfirmMs) {
       const candidate = this.seekCandidate;
-      if (
-        candidate
-        && candidate.direction === direction
-        && perfNow - candidate.firstPerf <= this.seekCandidateWindowMs
-      ) {
-        candidate.count += 1;
-        candidate.lastPerf = perfNow;
-      } else {
-        this.seekCandidate = { direction, count: 1, firstPerf: perfNow, lastPerf: perfNow };
-      }
-      seekDetected = this.seekCandidate.count >= 2;
-    } else {
-      this.seekCandidate = null;
-    }
+      const withinWindow = candidate && perfNow - candidate.firstPerf <= this.seekCandidateWindowMs;
+      const candidateElapsedMs = candidate ? perfNow - candidate.lastPerf : 0;
+      const candidateExpected = candidate
+        ? candidate.seconds + (candidate.state === 0 ? (candidateElapsedMs / 1000) * candidate.speed : 0)
+        : 0;
+      const coherent = Boolean(
+        withinWindow
+        && candidate.videoKey === nextVideoKey
+        && Math.abs((safeSeconds - candidateExpected) * 1000) <= this.seekCoherenceMs
+      );
 
-    if (seekDetected) {
+      if (!coherent) {
+        this.seekCandidate = {
+          seconds: safeSeconds,
+          state: safeState,
+          speed: safeSpeed,
+          videoKey: nextVideoKey,
+          direction: Math.sign(errorMs) || 1,
+          firstPerf: perfNow,
+          lastPerf: perfNow
+        };
+        return {
+          accepted: false,
+          invalid: false,
+          previous,
+          previousEstimate,
+          videoChanged: false,
+          stateChanged,
+          speedChanged,
+          seekDetected: false,
+          seekCandidate: true,
+          candidateRejected: false,
+          hardAnchor: false,
+          errorMs,
+          correctionMs: 0,
+          ready: this.ready,
+          becameReady: false,
+          priming: !this.ready
+        };
+      }
+
       this.hardAnchor(safeSeconds, perfNow, safeState, safeSpeed);
+      const readiness = this.acceptSample(timestamp, nextVideoKey, perfNow);
       return {
+        accepted: true,
+        invalid: false,
         previous,
         previousEstimate,
-        videoChanged,
+        videoChanged: false,
         stateChanged,
         speedChanged,
         seekDetected: true,
         seekCandidate: false,
+        candidateRejected: false,
         hardAnchor: true,
         errorMs,
-        correctionMs: 0
+        correctionMs: 0,
+        ...readiness
       };
     }
 
+    const candidateRejected = Boolean(this.seekCandidate);
+    this.seekCandidate = null;
+
     let correctionMs = 0;
-    if (absErrorMs > this.softDeadbandMs && absErrorMs < this.seekConfirmMs) {
-      correctionMs = clamp(errorMs * this.softGain, -this.maxCorrectionMs, this.maxCorrectionMs);
+    let hardAnchor = false;
+    if (stateChanged || speedChanged || safeState !== 0) {
+      this.hardAnchor(safeSeconds, perfNow, safeState, safeSpeed);
+      hardAnchor = true;
+    } else {
+      if (absErrorMs > this.softDeadbandMs) {
+        correctionMs = clamp(errorMs * this.softGain, -this.maxCorrectionMs, this.maxCorrectionMs);
+      }
+      this.anchorSeconds = Math.max(0, previousEstimate + correctionMs / 1000);
+      this.anchorPerf = perfNow;
+      this.playerState = safeState;
+      this.playbackSpeed = safeSpeed;
+      this.lastCorrectionMs = correctionMs;
     }
 
-    this.anchorSeconds = Math.max(0, previousEstimate + correctionMs / 1000);
-    this.anchorPerf = perfNow;
-    this.playerState = safeState;
-    this.playbackSpeed = safeSpeed;
-    this.lastCorrectionMs = correctionMs;
-
+    const readiness = this.acceptSample(timestamp, nextVideoKey, perfNow);
     return {
+      accepted: true,
+      invalid: false,
       previous,
       previousEstimate,
-      videoChanged,
+      videoChanged: false,
       stateChanged,
       speedChanged,
       seekDetected: false,
-      seekCandidate: Boolean(this.seekCandidate),
-      hardAnchor: false,
+      seekCandidate: false,
+      candidateRejected,
+      hardAnchor,
       errorMs,
-      correctionMs
+      correctionMs,
+      ...readiness
     };
   }
 }
@@ -347,4 +445,52 @@ export function computeLatestDueCommand(actions, currentIndex, currentTimeMs, re
     },
     skipped: Math.max(0, dueCount - 1)
   };
+}
+
+export function computeFirmwareDepthRange(minDepth, maxDepth) {
+  const max = clamp(Math.round(Number(maxDepth) || 0), 0, 100);
+  const min = clamp(Math.round(Number(minDepth) || 0), 0, max);
+  return {
+    min,
+    max,
+    depth: max,
+    stroke: max - min
+  };
+}
+
+export function findLastLocalMaximumBefore(actions, currentTimeMs) {
+  if (!Array.isArray(actions) || actions.length === 0) return null;
+  const time = Math.max(0, Number(currentTimeMs) || 0);
+  let candidate = null;
+
+  for (let index = 1; index < actions.length - 1; index += 1) {
+    const previous = actions[index - 1];
+    const current = actions[index];
+    const next = actions[index + 1];
+    if (Number(current.at) > time) break;
+    const risingIntoPeak = Number(current.pos) > Number(previous.pos);
+    const fallingOutOfPeak = Number(current.pos) >= Number(next.pos);
+    if (risingIntoPeak && fallingOutOfPeak) {
+      candidate = { index, action: { at: Number(current.at), pos: Number(current.pos) } };
+    }
+  }
+
+  return candidate;
+}
+
+export function computeGentleReentryDurationMs(fromPosition, toPosition, railPercentPerSecond = 15) {
+  const from = clamp(Number(fromPosition) || 0, 0, 100);
+  const to = clamp(Number(toPosition) || 0, 0, 100);
+  const speed = clamp(Number(railPercentPerSecond) || 15, 10, 40);
+  const distance = Math.abs(to - from);
+  if (distance < 0.5) return 0;
+  return clamp(Math.round((distance / speed) * 1000), 500, 10000);
+}
+
+export function isHereSphereVideoCleared(timestamp) {
+  if (!timestamp || typeof timestamp !== 'object' || Array.isArray(timestamp)) return false;
+  const key = String(timestamp.resource || timestamp.path || timestamp.identifier || '');
+  const duration = Number(timestamp.duration);
+  const state = Number(timestamp.playerState);
+  return !key && Number.isFinite(duration) && duration <= 0 && Number.isFinite(state) && state !== 0;
 }

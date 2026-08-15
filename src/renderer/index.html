@@ -11,7 +11,7 @@
     <header class="topbar">
       <div class="brand">
         <h1 data-i18n="app.heading">OSSM HereSphere</h1>
-        <span class="version">V0.1.8 RC4</span>
+        <span class="version">V0.1.9 RC2</span>
       </div>
       <div class="header-actions">
         <label class="language-control">
@@ -94,15 +94,28 @@
         </section>
 
         <section class="settings-section">
+          <h2 data-i18n="pause.title">Comportement de pause</h2>
+          <div class="checks pause-checks">
+            <label><input id="parkOnPause" type="checkbox"> <span data-i18n="pause.parkOnPause">Auto-park à la pause + reprise douce</span></label>
+          </div>
+          <p class="helper" data-i18n="pause.help">Décoché : Pause maintient la position. Coché : Pause ramène le bras en bas du rail, puis Lecture réinsère doucement avant de reprendre le script.</p>
+          <div class="sliders compact-sliders">
+            <label><span data-i18n="pause.reentrySpeed">Vitesse de reprise douce</span> <output id="reentrySpeedValue">15 %/s</output><input id="reentrySpeed" type="range" min="10" max="40" value="15"></label>
+          </div>
+        </section>
+
+        <section class="settings-section">
           <h2 data-i18n="ossm.advanced">Limites mécaniques</h2>
+          <p class="helper"><span data-i18n="ossm.effectiveRange">Plage de profondeur utilisée</span> : <strong id="effectiveRange">0% – 100%</strong></p>
           <div class="sliders">
             <label><span data-i18n="ossm.maxSpeed">Vitesse maximale</span> <output id="speedValue">0</output><input id="speed" type="range" min="0" max="100" value="0"></label>
-            <label><span data-i18n="ossm.maxStroke">Course maximale</span> <output id="strokeValue">0</output><input id="stroke" type="range" min="0" max="100" value="0"></label>
-            <label><span data-i18n="ossm.maxDepth">Profondeur maximale</span> <output id="depthValue">0</output><input id="depth" type="range" min="0" max="100" value="0"></label>
+            <label><span data-i18n="ossm.minDepth">Profondeur minimale</span> <output id="minDepthValue">0%</output><input id="minDepth" type="range" min="0" max="100" value="0"></label>
+            <label><span data-i18n="ossm.maxDepth">Profondeur maximale</span> <output id="maxDepthValue">100%</output><input id="maxDepth" type="range" min="0" max="100" value="100"></label>
             <label><span data-i18n="ossm.maxAcceleration">Accélération maximale</span> <output id="sensationValue">0</output><input id="sensation" type="range" min="0" max="100" value="0"></label>
             <label><span data-i18n="ossm.deviceBuffer">Buffer périphérique</span> <output id="bufferValue">0 ms</output><input id="buffer" type="range" min="0" max="200" value="0"></label>
             <label><span data-i18n="ossm.timeOffset">Décalage temporel</span> <output id="offsetValue">5 ms</output><input id="offset" type="range" min="-100" max="100" value="5"></label>
           </div>
+          <p class="helper" data-i18n="ossm.rangeHelp">Ces deux pourcentages sont convertis en Max Depth / Max Stroke R+D. Ils réduisent la plage de jeu sans modifier le funscript.</p>
         </section>
 
         <details class="subpanel">
@@ -197,7 +210,7 @@
       <div class="about-heading">
         <div>
           <h2 data-i18n="about.title">OSSM HereSphere Controller</h2>
-          <p class="about-version"><span data-i18n="about.version">Version</span> <strong id="aboutVersion">0.1.8</strong></p>
+          <p class="about-version"><span data-i18n="about.version">Version</span> <strong id="aboutVersion">0.1.9</strong></p>
         </div>
         <button id="aboutClose" value="close" class="secondary small" data-i18n="common.close">Close</button>
       </div>

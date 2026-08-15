@@ -1,4 +1,24 @@
-registry=https://registry.npmjs.org/
-replace-registry-host=always
-audit=false
-fund=false
+OSSM HereSphere Controller v0.1.9 RC2
+Core-stability and intentional behavior-change record
+
+The stable native OSSM Streaming scheduler and BLE serialization model remain unchanged:
+
+- Native BLE Streaming only; no StrokeEngine fallback.
+- BLE operations remain serialized through the existing arbiter.
+- Pending script Streaming commands may be replaced/dropped; already transmitted commands are not mechanically recalled.
+- HereSphere loss/reconnection does not send go:streaming or rewrite motor parameters.
+- HereSphere loss/reconnection does not itself generate parking, alignment, catch-up, or mechanical resynchronization.
+- Two coherent timestamps are required for a new HereSphere session.
+- Every clock jump >= 800 ms requires confirmation; invalid timestamp fields are rejected.
+- Silent HereSphere sockets are cleaned after five minutes.
+
+Intentional RC2 behavior-layer changes:
+
+- HereSphere Pause is distinguished from an unloaded/closed video.
+- Normal Pause holds position and does not auto-park.
+- Video close/unload triggers auto-park.
+- Auto-park always targets raw Streaming position 100 (bottom of rail), independent of Reverse.
+- Optional Park-on-pause mode adds a controlled gentle re-entry before script scheduling resumes.
+- User-facing minimum/maximum depth percentages are translated to native firmware Depth/Stroke values; funscript values are not rewritten.
+
+Current source hashes are recorded in SOURCE_MANIFEST_SHA256.txt.

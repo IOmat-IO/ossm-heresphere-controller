@@ -5,7 +5,8 @@ const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 const { pathToFileURL } = require('url');
-const { HereSphereFrameParser } = require('../src/main/heresphere-client');
+const { HereSphereFrameParser, isUsableHereSphereTimestamp } = require('../src/main/heresphere-client');
+const { HereSphereSessionManager, DEFAULT_GHOST_TIMEOUT_MS } = require('../src/main/heresphere-session');
 const { DEFAULT_HERESPHERE_PORT, isPrivateIpv4 } = require('../src/main/heresphere-discovery');
 const { resolveFunscript, videoNamesFromSource } = require('../src/main/script-library');
 const { SettingsStore } = require('../src/main/settings-store');
@@ -29,6 +30,10 @@ async function testFrameParser() {
   const frame2 = Buffer.concat([Buffer.from([0, 0, 0, 0]), payload2]);
   const decoded2 = parser.push(frame2);
   assert(decoded2.length === 1 && decoded2[0].playerState === 1, 'Décodage de repli ABHS incorrect.');
+  assert(isUsableHereSphereTimestamp(decoded1[0]), 'Un timestamp complet doit être accepté.');
+  assert(isUsableHereSphereTimestamp({ currentTime: 0, duration: 0, playerState: 1, playbackSpeed: 0, resource: null, path: null, identifier: null }), 'Le message HereSphere explicite sans vidéo doit atteindre le renderer.');
+  assert(!isUsableHereSphereTimestamp({ currentTime: 4, duration: 100, playerState: 1, playbackSpeed: 0, resource: 'file:///video.mp4' }), 'Une vitesse nulle avec vidéo chargée doit rester invalide.');
+  assert(!isUsableHereSphereTimestamp({ currentTime: null, playerState: 0, playbackSpeed: 1 }), 'Un currentTime invalide doit être rejeté.');
 }
 
 function testScriptMatching() {
@@ -104,25 +109,109 @@ async function testFlightRecorder() {
   }
 }
 
+async function testHereSphereSessionManager() {
+  const clients = [];
+  const statuses = [];
+  let nowMs = 1000;
+
+  class FakeClient {
+    constructor(callbacks) {
+      this.callbacks = callbacks;
+      this.disconnected = false;
+      clients.push(this);
+    }
+
+    connect(host, port) {
+      this.host = host;
+      this.port = port;
+      this.callbacks.onStatus({ state: 'connecting', host, port });
+    }
+
+    disconnect() {
+      this.disconnected = true;
+    }
+
+    status(state) {
+      this.callbacks.onStatus({ state, host: this.host, port: this.port });
+    }
+
+    timestamp(value) {
+      this.callbacks.onTimestamp(value, { host: this.host, port: this.port, sessionId: clients.indexOf(this) + 1 });
+    }
+  }
+
+  const manager = new HereSphereSessionManager({
+    discover: async () => ({ host: '127.0.0.1', port: 23554, source: 'test' }),
+    port: 23554,
+    onStatus: (status) => statuses.push(status.state),
+    onTimestamp: () => {},
+    onLog: () => {},
+    createClient: (callbacks) => new FakeClient(callbacks),
+    directDelaysMs: [5],
+    discoveryAfterMs: 1000,
+    discoveryRetryMs: 5,
+    ghostTimeoutMs: 50,
+    ghostCheckMs: 60000,
+    now: () => nowMs
+  });
+
+  await manager.start({ preferredHost: '127.0.0.1' });
+  assert(clients.length === 1 && clients[0].host === '127.0.0.1', 'La session initiale HereSphere n’a pas été créée.');
+  clients[0].status('connected');
+  clients[0].timestamp({ currentTime: 1, playerState: 0, playbackSpeed: 1 });
+  clients[0].status('disconnected');
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert(clients.length >= 2 && clients[1].host === '127.0.0.1', 'La reconnexion directe sur la dernière adresse a échoué.');
+  assert(statuses.includes('reconnecting'), 'L’état de reconnexion automatique n’a pas été émis.');
+
+  clients[1].status('connected');
+  clients[1].timestamp({ currentTime: 2, playerState: 0, playbackSpeed: 1 });
+  nowMs += 60;
+  manager.checkGhostSession();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert(clients[1].disconnected, 'La socket fantôme doit être nettoyée après le délai configuré.');
+
+  const countBeforeStop = clients.length;
+  manager.disconnect();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert(clients.length === countBeforeStop, 'Une déconnexion manuelle ne doit pas relancer la recherche.');
+  manager.close();
+  assert(DEFAULT_GHOST_TIMEOUT_MS === 5 * 60 * 1000, 'Le délai de socket fantôme doit rester fixé à cinq minutes.');
+}
+
 async function testCore(root) {
   const core = await import(pathToFileURL(path.join(root, 'src/renderer/core.mjs')).href);
-  const { StabilizedHereSphereClock, BleOperationArbiter, computeLatestDueCommand } = core;
+  const { StabilizedHereSphereClock, BleOperationArbiter, computeLatestDueCommand, computeFirmwareDepthRange, findLastLocalMaximumBefore, computeGentleReentryDurationMs, isHereSphereVideoCleared } = core;
 
   const clock = new StabilizedHereSphereClock();
   let result = clock.update({ currentTime: 10, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1000);
-  assert(result.hardAnchor && Math.abs(clock.nowAt(1100) - 10.1) < 0.0001, 'Ancrage initial de l’horloge incorrect.');
+  assert(result.accepted && result.hardAnchor && !clock.isReady(), 'Le premier timestamp doit amorcer la session sans autoriser le mouvement.');
+  assert(Math.abs(clock.nowAt(1100) - 10.1) < 0.0001, 'Ancrage initial de l’horloge incorrect.');
   result = clock.update({ currentTime: 10.08, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1100);
+  assert(result.accepted && result.becameReady && clock.isReady(), 'Deux timestamps cohérents doivent valider la session.');
   assert(!result.seekDetected && result.correctionMs === 0, 'Le jitter faible ne doit pas déclencher de correction.');
   result = clock.update({ currentTime: 10.5, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1200);
-  assert(!result.seekDetected && result.correctionMs === 20, 'La correction progressive doit être plafonnée à 20 ms.');
-  result = clock.update({ currentTime: 15, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1300);
-  assert(result.seekDetected && Math.abs(clock.nowAt(1300) - 15) < 0.0001, 'Un seek massif doit être détecté immédiatement.');
+  assert(result.accepted && !result.seekDetected && result.correctionMs === 20, 'La correction progressive doit être plafonnée à 20 ms.');
 
-  const confirmClock = new StabilizedHereSphereClock();
-  confirmClock.update({ currentTime: 0, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 0);
-  const firstCandidate = confirmClock.update({ currentTime: 1, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 100);
-  const secondCandidate = confirmClock.update({ currentTime: 1.1, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 200);
-  assert(!firstCandidate.seekDetected && secondCandidate.seekDetected, 'Un seek intermédiaire doit être confirmé par deux timestamps.');
+  const beforeInvalid = clock.nowAt(1250);
+  result = clock.update({ currentTime: undefined, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1250);
+  assert(!result.accepted && result.invalid && Math.abs(clock.nowAt(1250) - beforeInvalid) < 0.0001, 'Un timestamp invalide ne doit jamais être ramené à zéro.');
+
+  const seekClock = new StabilizedHereSphereClock();
+  seekClock.update({ currentTime: 10, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1000);
+  seekClock.update({ currentTime: 10.1, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1100);
+  const firstCandidate = seekClock.update({ currentTime: 15, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1200);
+  assert(!firstCandidate.accepted && firstCandidate.seekCandidate && !firstCandidate.seekDetected, 'Même un saut massif doit être mis en quarantaine une trame.');
+  assert(Math.abs(seekClock.nowAt(1200) - 10.2) < 0.0001, 'La première valeur aberrante ne doit pas déplacer l’horloge.');
+  const secondCandidate = seekClock.update({ currentTime: 15.1, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1300);
+  assert(secondCandidate.accepted && secondCandidate.seekDetected && Math.abs(seekClock.nowAt(1300) - 15.1) < 0.0001, 'Deux timestamps cohérents doivent confirmer le seek.');
+
+  const rejectedClock = new StabilizedHereSphereClock();
+  rejectedClock.update({ currentTime: 20, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1000);
+  rejectedClock.update({ currentTime: 20.1, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1100);
+  const outlier = rejectedClock.update({ currentTime: 40, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1200);
+  const normal = rejectedClock.update({ currentTime: 20.3, playerState: 0, playbackSpeed: 1 }, 'video.mp4', 1300);
+  assert(outlier.seekCandidate && normal.accepted && normal.candidateRejected && !normal.seekDetected, 'Une valeur isolée doit être rejetée puis la lecture reprise immédiatement.');
 
   const actions = [
     { at: 0, pos: 0 },
@@ -133,6 +222,26 @@ async function testCore(root) {
   const due = computeLatestDueCommand(actions, 0, 250, true);
   assert(due.nextIndex === 3 && due.skipped === 2, 'Le calcul des actions dépassées est incorrect.');
   assert(due.command.target === 0 && due.command.duration === 100, 'La cible Reverse ou la durée est incorrecte.');
+
+  const range = computeFirmwareDepthRange(20, 65);
+  assert(range.min === 20 && range.max === 65 && range.depth === 65 && range.stroke === 45, 'La conversion Min/Max vers Depth/Stroke est incorrecte.');
+
+  const peakActions = [
+    { at: 0, pos: 10 },
+    { at: 100, pos: 80 },
+    { at: 200, pos: 20 },
+    { at: 300, pos: 90 },
+    { at: 400, pos: 30 }
+  ];
+  const peak = findLastLocalMaximumBefore(peakActions, 350);
+  assert(peak && peak.index === 3 && peak.action.pos === 90, 'Le dernier maximum local avant la pause est incorrect.');
+  assert(findLastLocalMaximumBefore(peakActions, 50) === null, 'Aucun pic futur ne doit être utilisé pour la reprise douce.');
+
+  assert(computeGentleReentryDurationMs(100, 40, 15) === 4000, 'La durée de reprise douce est incorrecte.');
+  assert(computeGentleReentryDurationMs(100, 100, 15) === 0, 'Une reprise sans déplacement doit avoir une durée nulle.');
+
+  assert(!isHereSphereVideoCleared({ resource: 'file:///video.mp4', duration: 120, playerState: 1, playbackSpeed: 1 }), 'Une vidéo simplement en pause ne doit pas être classée comme fermée.');
+  assert(isHereSphereVideoCleared({ resource: null, path: null, identifier: null, duration: 0, playerState: 1, playbackSpeed: 0 }), 'L’état HereSphere sans vidéo doit être détecté.');
 
   let active = 0;
   let maxActive = 0;
@@ -163,6 +272,7 @@ function testStaticProject(root) {
     'src/main/preload.js',
     'src/main/heresphere-client.js',
     'src/main/heresphere-discovery.js',
+    'src/main/heresphere-session.js',
     'src/main/script-library.js',
     'src/main/settings-store.js',
     'src/main/flight-recorder.js',
@@ -178,7 +288,7 @@ function testStaticProject(root) {
   for (const relative of required) assert(fs.existsSync(path.join(root, relative)), `Fichier manquant : ${relative}`);
 
   const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-  assert(packageJson.version === '0.1.8', 'La version package doit être 0.1.8.');
+  assert(packageJson.version === '0.1.9', 'La version package doit être 0.1.9.');
   assert(packageJson.author === 'IOmat', 'L’auteur package doit être IOmat.');
   assert(packageJson.build?.win?.target?.[0]?.target === 'nsis', 'La cible principale doit être un installateur NSIS.');
   assert(packageJson.build?.nsis?.displayLanguageSelector === true, 'Le sélecteur de langue de l’installateur est absent.');
@@ -196,7 +306,7 @@ function testStaticProject(root) {
     'hsHost', 'hsPort', 'resumeAutoButton', 'disarmButton', 'ossmConnect', 'bleSuccess', 'bleErrors',
     'droppedCommands', 'resyncCount', 'bleQueueDepth', 'clockCorrection', 'sleepBlocker', 'languageSelect', 'languageDialog',
     'openLogFolder', 'purgeLogs', 'logsEnabled', 'logTotalSize', 'flightLogPath',
-    'aboutButton', 'aboutDialog', 'aboutVersion'
+    'aboutButton', 'aboutDialog', 'aboutVersion', 'parkOnPause', 'reentrySpeed', 'minDepth', 'maxDepth', 'effectiveRange'
   ]) {
     assert(html.includes(`id="${requiredId}"`), `Élément HTML manquant : ${requiredId}`);
   }
@@ -204,7 +314,14 @@ function testStaticProject(root) {
   assert(!renderer.includes('go:strokeEngine'), 'La V1.4 ne doit jamais basculer vers le StrokeEngine.');
   assert(!renderer.includes('readStateOnce'), 'La V1.4 ne doit pas effectuer de lectures d’état concurrentes pour le parking.');
   assert(renderer.includes('STREAM_PARK_DURATION_MS') && renderer.includes("kind: 'park'"), 'Le parking Streaming est absent.');
+  assert(renderer.includes('const STREAM_PARK_RAW_TARGET = 100') && !renderer.includes('100 - logicalRetracted'), 'L’auto-park doit toujours viser le bas du rail indépendamment de Reverse.');
+  assert(renderer.includes('isHereSphereVideoCleared') && renderer.includes('handleHereSphereVideoCleared'), 'La distinction Pause / sortie de vidéo est absente.');
+  assert(renderer.includes('startGentleReentry') && renderer.includes("kind: 'reentry'"), 'La reprise douce après auto-park est absente.');
+  assert(core.includes('computeFirmwareDepthRange') && html.includes('id="minDepth"') && html.includes('id="maxDepth"'), 'La plage de profondeur Min/Max est absente.');
   assert(renderer.includes('computeLatestDueCommand') && core.includes('class BleOperationArbiter'), 'L’arbitre BLE ou le scheduler fiable est absent.');
+  assert(mainSource.includes('HereSphereSessionManager') && renderer.includes('invalidateHereSphereSession'), 'Le gestionnaire de reprise HereSphere est absent.');
+  assert(core.includes('requiredSessionSamples') && core.includes('candidateRejected'), 'La validation renforcée des timestamps est absente.');
+  assert(renderer.includes('resumeAfterClockCandidate') && !renderer.includes('écart horloge stabilisé'), 'La reprise après timestamp isolé doit être immédiate, sans temporisation artificielle.');
   assert(mainSource.includes("powerSaveBlocker.start('prevent-display-sleep')"), 'L’inhibition de veille prevent-display-sleep est absente.');
   assert(mainSource.includes('backgroundThrottling: false'), 'La désactivation du throttling du renderer en arrière-plan est absente.');
   assert(mainSource.includes("ipcMain.handle('power-save-status'") && preload.includes('powerSave'), 'Le contrôle visible de l’inhibition de veille est absent.');
@@ -228,8 +345,9 @@ async function main() {
   testScriptMatching();
   await testPersistentSettings();
   await testFlightRecorder();
+  await testHereSphereSessionManager();
   await testCore(root);
-  console.log('Vérification du projet V0.1.8 RC4 : OK');
+  console.log('Vérification du projet V0.1.9 RC2 : OK');
 }
 
 main().catch((error) => {

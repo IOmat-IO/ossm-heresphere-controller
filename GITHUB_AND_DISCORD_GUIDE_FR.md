@@ -1,83 +1,51 @@
-# Building OSSM HereSphere from source
+# Guide de publication GitHub et Discord
 
-This repository contains the complete source used for the `v0.1.8-rc4` Windows release.
+Ce fichier sert de pense-bête après la compilation de la RC2.
 
-## Requirements
+## Fichiers à placer dans le dépôt GitHub
 
-- Windows 10 or Windows 11, x64
-- Node.js with npm available in `PATH`
-- Internet access during dependency installation and Electron packaging
+À la racine du dépôt public :
 
-Node.js and npm are required only to build or run the source tree. They are not required by users of the packaged installer.
+- `README.md`
+- `NOTICE.md`
+- `NO_LICENSE.md`
 
-## Verify the source tree
+Tu peux également ajouter :
 
-From a Command Prompt or PowerShell opened in the repository folder:
+- `RELEASE_NOTES_v0.1.9-rc2.md`
+- une capture d'écran de l'application dans un dossier `images`
 
-```powershell
-npm.cmd run check
-```
+Ne dépose pas l'installateur comme fichier ordinaire du dépôt.
 
-The expected result is:
+## Fichiers à joindre à la Release
 
-```text
-Verification of project V0.1.8 RC4: OK
-```
+Après compilation, dans la section **Releases** de GitHub, joins :
 
-The checker validates the expected project structure and the frozen motor-core hashes.
+- `OSSM-HereSphere-Setup-0.1.9-x64.exe`
+- `OSSM-HereSphere-Setup-0.1.9-x64.exe.sha256.txt`
 
-## Run from source
+Le script `BUILD_INSTALLER.bat` génère les deux fichiers dans `dist`.
 
-The convenience script is:
+## Paramètres conseillés pour la Release
 
-```text
-INSTALL_AND_RUN_SOURCE.bat
-```
-
-Equivalent commands:
-
-```powershell
-npm.cmd install --no-audit --no-fund
-npm.cmd run check
-npm.cmd run start
-```
-
-## Build the Windows installer
-
-Run:
+Tag :
 
 ```text
-BUILD_INSTALLER.bat
+v0.1.9-rc2
 ```
 
-The script:
-
-1. uses the public npm registry;
-2. installs the exact dependency tree from `package-lock.json`;
-3. runs the project checks;
-4. builds the Windows x64 NSIS installer;
-5. creates a SHA-256 checksum file.
-
-Expected output files:
+Titre :
 
 ```text
-dist\OSSM-HereSphere-Setup-0.1.8-x64.exe
-dist\OSSM-HereSphere-Setup-0.1.8-x64.exe.sha256.txt
+OSSM HereSphere Controller v0.1.9 RC2
 ```
 
-## Packaging notes
+Coche **Set as a pre-release**.
 
-- The current release is unsigned.
-- `signAndEditExecutable` is disabled because this release does not use a signing certificate or custom executable resources.
-- The installer may therefore trigger a Windows SmartScreen warning.
-- Builds are based on fixed npm package versions, but installer files are not guaranteed to be byte-for-byte identical across machines because packaging metadata and timestamps can vary.
+Copie le contenu de `RELEASE_NOTES_v0.1.9-rc2.md` dans la description de la Release.
 
-## Source layout
+## Partage dans Discord
 
-```text
-src/main/       Electron main process, HereSphere discovery, settings and logs
-src/renderer/   Interface, BLE control, scheduler and translations
-scripts/        Project verification
-package.json    Application metadata and Electron Builder configuration
-package-lock.json  Exact dependency versions and integrity hashes
-```
+Une fois la Release publiée, ouvre sa page et copie l'adresse de la page complète, pas seulement l'adresse directe du fichier `.exe`.
+
+Utilise ensuite le texte de `DISCORD_ANNOUNCEMENT_TEMPLATE.md` et remplace le texte entre crochets par le lien de la Release.

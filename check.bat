@@ -1,5 +1,4 @@
-node_modules/
-dist/
-*.log
-.DS_Store
-Thumbs.db
+@echo off
+cd /d "%~dp0"
+npm.cmd run check
+pause

@@ -1,61 +1,15 @@
-{
-  "name": "ossm-heresphere-rd",
-  "version": "0.1.8",
-  "description": "Standalone HereSphere to native OSSM Streaming controller — Release Candidate 4.",
-  "main": "src/main/main.js",
-  "private": true,
-  "license": "UNLICENSED",
-  "scripts": {
-    "start": "electron .",
-    "check": "node scripts/check-project.js",
-    "build:win": "electron-builder --win nsis --x64",
-    "build:portable": "electron-builder --win portable --x64"
-  },
-  "devDependencies": {
-    "electron": "33.2.1",
-    "electron-builder": "25.1.8"
-  },
-  "build": {
-    "appId": "local.ossm.heresphere.rdv1",
-    "productName": "OSSM HereSphere",
-    "directories": {
-      "output": "dist"
-    },
-    "files": [
-      "src/**/*",
-      "package.json",
-      "README.md",
-      "NOTICE.md",
-      "NO_LICENSE.md"
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "artifactName": "OSSM-HereSphere-Setup-${version}-${arch}.${ext}",
-      "signAndEditExecutable": false
-    },
-    "nsis": {
-      "oneClick": true,
-      "perMachine": false,
-      "displayLanguageSelector": true,
-      "installerLanguages": [
-        "fr_FR",
-        "en_US",
-        "es_ES",
-        "pt_BR"
-      ],
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "OSSM HereSphere",
-      "runAfterFinish": true,
-      "deleteAppDataOnUninstall": false
-    }
-  },
-  "author": "IOmat"
-}
+# Security and trust
+
+## Unsigned Windows installer
+
+The current Windows installer is not digitally signed. Windows SmartScreen may warn before execution. Download release binaries only from the official GitHub Releases page and compare their SHA-256 checksum when needed.
+
+## Reviewing and rebuilding
+
+The full source code, dependency lock file and build instructions are published so that the application can be reviewed and rebuilt independently.
+
+The application does not intentionally upload analytics, funscripts or diagnostic logs. Detailed logs are disabled by default and remain on the local PC unless the user shares them manually.
+
+## Reporting a security issue
+
+Do not publish sensitive device information or private diagnostic data in a public issue. Contact the repository maintainer through GitHub first and provide only the minimum information required to reproduce the problem.

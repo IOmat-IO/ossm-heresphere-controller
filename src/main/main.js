@@ -2,7 +2,7 @@
 
 const { app, BrowserWindow, ipcMain, session, dialog, powerSaveBlocker, shell } = require('electron');
 const path = require('path');
-const { HereSphereClient } = require('./heresphere-client');
+const { HereSphereSessionManager } = require('./heresphere-session');
 const { DEFAULT_HERESPHERE_PORT, discoverHereSphere } = require('./heresphere-discovery');
 const fs = require('fs/promises');
 const { scanFunscriptFolder, resolveFunscript } = require('./script-library');
@@ -14,7 +14,7 @@ app.commandLine.appendSwitch('enable-experimental-web-platform-features');
 let mainWindow = null;
 let pendingBluetoothCallback = null;
 const deviceCache = new Map();
-let hereSphereClient = null;
+let hereSphereSession = null;
 let scriptLibrary = { root: '', entries: [] };
 let hereSphereAutoConnectPromise = null;
 let settingsStore = null;
@@ -103,8 +103,8 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
-    hereSphereClient?.disconnect();
-    hereSphereClient = null;
+    hereSphereSession?.close();
+    hereSphereSession = null;
     mainWindow = null;
     pendingBluetoothCallback = null;
     deviceCache.clear();
@@ -149,33 +149,30 @@ ipcMain.on('bluetooth-cancel-selection', () => {
   deviceCache.clear();
 });
 
-function connectHereSphere(host, port = DEFAULT_HERESPHERE_PORT) {
-  hereSphereClient?.disconnect();
-  hereSphereClient = new HereSphereClient({
+function ensureHereSphereSession() {
+  if (hereSphereSession) return hereSphereSession;
+  hereSphereSession = new HereSphereSessionManager({
+    discover: discoverHereSphere,
+    port: DEFAULT_HERESPHERE_PORT,
     onStatus: (status) => sendToRenderer('heresphere-status', status),
     onTimestamp: (timestamp) => sendToRenderer('heresphere-timestamp', timestamp),
     onLog: (message) => sendToRenderer('heresphere-log', message)
   });
-  hereSphereClient.connect(host, port);
+  return hereSphereSession;
 }
 
-ipcMain.handle('heresphere-connect', (_event, settings) => {
+ipcMain.handle('heresphere-connect', async (_event, settings) => {
   const host = String(settings?.host || '').trim();
   if (!host) throw new Error('Adresse HereSphere manquante.');
-  connectHereSphere(host, DEFAULT_HERESPHERE_PORT);
-  return { ok: true, host, port: DEFAULT_HERESPHERE_PORT };
+  return ensureHereSphereSession().start({ preferredHost: host, force: true });
 });
 
 ipcMain.handle('heresphere-auto-connect', async (_event, settings) => {
   if (hereSphereAutoConnectPromise) return hereSphereAutoConnectPromise;
-  hereSphereAutoConnectPromise = (async () => {
-    const preferredHost = String(settings?.preferredHost || '').trim();
-    sendToRenderer('heresphere-status', { state: 'discovering', message: `Recherche automatique sur le port ${DEFAULT_HERESPHERE_PORT}…` });
-    const result = await discoverHereSphere({ preferredHost, port: DEFAULT_HERESPHERE_PORT });
-    if (!result) throw new Error(`Aucun serveur HereSphere détecté sur le port ${DEFAULT_HERESPHERE_PORT}.`);
-    connectHereSphere(result.host, result.port);
-    return { ok: true, ...result };
-  })();
+  hereSphereAutoConnectPromise = ensureHereSphereSession().start({
+    preferredHost: String(settings?.preferredHost || '').trim(),
+    force: Boolean(settings?.force)
+  });
   try {
     return await hereSphereAutoConnectPromise;
   } finally {
@@ -184,8 +181,7 @@ ipcMain.handle('heresphere-auto-connect', async (_event, settings) => {
 });
 
 ipcMain.handle('heresphere-disconnect', () => {
-  hereSphereClient?.disconnect();
-  hereSphereClient = null;
+  hereSphereSession?.disconnect();
   return { ok: true };
 });
 

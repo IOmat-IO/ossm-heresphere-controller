@@ -2,7 +2,11 @@ import {
   BleOperationArbiter,
   StabilizedHereSphereClock,
   clamp,
-  computeLatestDueCommand
+  computeLatestDueCommand,
+  computeFirmwareDepthRange,
+  findLastLocalMaximumBefore,
+  computeGentleReentryDurationMs,
+  isHereSphereVideoCleared
 } from './core.mjs';
 import { getLanguage, setLanguage, t } from './i18n.js';
 
@@ -16,9 +20,9 @@ const OSSM = Object.freeze({
 
 const STALE_TIMESTAMP_MS = 3000;
 const DEFAULT_HERESPHERE_PORT = 23554;
-const HERESPHERE_RECONNECT_MS = 5000;
 const STREAM_PARK_DELAY_MS = 300;
 const STREAM_PARK_DURATION_MS = 800;
+const STREAM_PARK_RAW_TARGET = 100;
 const BLE_ERROR_WINDOW_MS = 10000;
 const BLE_ERROR_LIMIT = 3;
 const BLE_RECOVERY_DELAY_MS = 250;
@@ -30,9 +34,9 @@ const ui = Object.fromEntries([
   'globalState', 'languageSelect', 'languageDialog', 'aboutButton', 'aboutDialog', 'aboutClose', 'aboutVersion',
   'hsBadge', 'hsHost', 'hsPort', 'hsConnect', 'hsDisconnect', 'videoPath', 'playerState', 'videoTime', 'playbackSpeed',
   'scriptBadge', 'scriptFolder', 'chooseScriptFolder', 'refreshScriptFolder', 'autoMatchStatus', 'libraryCount', 'matchMode',
-  'scriptFile', 'scriptName', 'rawActionCount', 'simpleActionCount', 'scriptDuration', 'simpleMode', 'reverseMode',
-  'ossmBadge', 'ossmConnect', 'ossmDisconnect', 'speed', 'stroke', 'depth', 'sensation', 'buffer', 'offset',
-  'speedValue', 'strokeValue', 'depthValue', 'sensationValue', 'bufferValue', 'offsetValue',
+  'scriptFile', 'scriptName', 'rawActionCount', 'simpleActionCount', 'scriptDuration', 'simpleMode', 'reverseMode', 'parkOnPause', 'reentrySpeed', 'reentrySpeedValue',
+  'ossmBadge', 'ossmConnect', 'ossmDisconnect', 'speed', 'minDepth', 'maxDepth', 'sensation', 'buffer', 'offset',
+  'speedValue', 'minDepthValue', 'maxDepthValue', 'effectiveRange', 'sensationValue', 'bufferValue', 'offsetValue',
   'disarmButton', 'resumeAutoButton', 'sentPosition', 'commandsSent', 'actionIndex', 'timestampAge',
   'bleSuccess', 'bleErrors', 'droppedCommands', 'resyncCount', 'bleQueueDepth', 'clockCorrection', 'sleepBlocker',
   'log', 'clearLog', 'openLogFolder', 'purgeLogs', 'logsEnabled', 'logsStatus', 'logTotalSize', 'flightLogPath', 'bluetoothDialog', 'bluetoothDevices', 'bluetoothCancel'
@@ -213,6 +217,37 @@ function segmentSnapshot(actions, currentTimeMs, reverse = false) {
   };
 }
 
+function buildGentleReentryTarget(actions, currentTimeMs, reverse = false) {
+  if (!Array.isArray(actions) || actions.length === 0) return null;
+  const peak = findLastLocalMaximumBefore(actions, currentTimeMs);
+  let logicalPosition = null;
+  let sourceAt = currentTimeMs;
+  let sourceIndex = null;
+  let source = 'current-position';
+
+  if (peak) {
+    logicalPosition = Number(peak.action.pos);
+    sourceAt = Number(peak.action.at);
+    sourceIndex = peak.index;
+    source = 'last-local-maximum';
+  } else {
+    const snapshot = segmentSnapshot(actions, currentTimeMs, false);
+    if (!snapshot) return null;
+    logicalPosition = Number(snapshot.logicalPosition);
+    sourceIndex = snapshot.previousIndex;
+  }
+
+  if (!Number.isFinite(logicalPosition)) return null;
+  const rawTarget = reverse ? 100 - logicalPosition : logicalPosition;
+  return {
+    source,
+    sourceAt,
+    sourceIndex,
+    logicalPosition: Number(logicalPosition.toFixed(3)),
+    rawTarget: Number(clamp(rawTarget, 0, 100).toFixed(3))
+  };
+}
+
 class OssmStreamingBle {
   constructor() {
     this.device = null;
@@ -319,11 +354,23 @@ class OssmStreamingBle {
       if (state && typeof state === 'object') {
         this.lastState = state;
         let learned = false;
-        for (const name of ['speed', 'stroke', 'depth', 'sensation']) {
+        for (const name of ['speed', 'sensation']) {
           if (!Number.isFinite(Number(rememberedMotorSettings[name])) && Number.isFinite(Number(state[name]))) {
             updateSlider(name, Number(state[name]), false);
+            rememberedMotorSettings[name] = Number(state[name]);
             learned = true;
           }
+        }
+        if ((!Number.isFinite(Number(rememberedMotorSettings.depth)) || !Number.isFinite(Number(rememberedMotorSettings.stroke)))
+          && Number.isFinite(Number(state.depth)) && Number.isFinite(Number(state.stroke))) {
+          const depth = clamp(Math.round(Number(state.depth)), 0, 100);
+          const stroke = clamp(Math.round(Number(state.stroke)), 0, 100);
+          ui.maxDepth.value = String(depth);
+          ui.minDepth.value = String(Math.max(0, depth - stroke));
+          updateDepthRangeUi(false);
+          rememberedMotorSettings.depth = depth;
+          rememberedMotorSettings.stroke = stroke;
+          learned = true;
         }
         if (!Number.isFinite(Number(rememberedMotorSettings.buffer)) && Number.isFinite(Number(state.buffer))) {
           updateSlider('buffer', Number(state.buffer) * 2, false);
@@ -543,12 +590,12 @@ class RdScheduler {
     this.stop();
     ossm.clearPendingStream('écart horloge à confirmer');
     if (this.seekSettleTimer) clearTimeout(this.seekSettleTimer);
-    this.seekSettleTimer = setTimeout(() => {
-      this.seekSettleTimer = null;
-      if (!armed || !ossm.connected || !clock.isPlaying() || streamPark.active) return;
-      this.seekTo(clock.nowAt(), 'écart horloge stabilisé');
-      this.start();
-    }, 250);
+    this.seekSettleTimer = null;
+  }
+
+  resumeAfterClockCandidate() {
+    if (!armed || !ossm.connected || !clock.isPlaying() || streamPark.active) return;
+    this.start();
   }
 
   settleAfterSeek(seconds) {
@@ -556,13 +603,8 @@ class RdScheduler {
     if (this.seekSettleTimer) clearTimeout(this.seekSettleTimer);
     this.seekSettleTimer = null;
     this.seekTo(seconds, 'seek HereSphere confirmé');
-    if (this.seekSettleTimer) clearTimeout(this.seekSettleTimer);
-    this.seekSettleTimer = setTimeout(() => {
-      this.seekSettleTimer = null;
-      if (!armed || !ossm.connected || !clock.isPlaying() || streamPark.active) return;
-      this.seekTo(clock.nowAt());
-      this.start();
-    }, 200);
+    if (!armed || !ossm.connected || !clock.isPlaying() || streamPark.active) return;
+    this.start();
   }
 
   recoverAfterBleError() {
@@ -583,8 +625,10 @@ class StreamingParkController {
     this.delayTimer = null;
     this.finishTimer = null;
     this.active = false;
+    this.phase = '';
     this.paused = false;
     this.resumeRequested = false;
+    this.pendingReentry = null;
     this.parkUntilPerf = 0;
     this.runToken = 0;
   }
@@ -599,69 +643,230 @@ class StreamingParkController {
     this.finishTimer = null;
   }
 
+  cancelActiveTracking(reason = '') {
+    if (!this.active) return;
+    this.runToken += 1;
+    this.clearFinish();
+    flight.record('motion_phase_cancelled', { phase: this.phase, reason, videoSeconds: Number(clock.nowAt().toFixed(6)) });
+    this.active = false;
+    this.phase = '';
+    this.parkUntilPerf = 0;
+    updateGlobalState();
+  }
+
+  captureReentryTarget() {
+    if (!parsedScript?.actions?.length) return null;
+    const currentTimeMs = Math.max(0, clock.nowAt() * 1000);
+    const target = buildGentleReentryTarget(parsedScript.actions, currentTimeMs, ui.reverseMode.checked);
+    if (!target) return null;
+    flight.record('reentry_target_captured', {
+      ...target,
+      pauseTimeMs: currentTimeMs,
+      reverse: ui.reverseMode.checked,
+      minDepth: Number(ui.minDepth.value),
+      maxDepth: Number(ui.maxDepth.value)
+    });
+    return target;
+  }
+
   onPause({ initial = false } = {}) {
-    flight.record('park_pause_received', { initial, active: this.active, armed, connected: ossm.connected, videoSeconds: Number(clock.nowAt().toFixed(6)) });
+    flight.record('park_pause_received', {
+      initial,
+      active: this.active,
+      phase: this.phase,
+      armed,
+      connected: ossm.connected,
+      parkOnPause: Boolean(ui.parkOnPause.checked),
+      videoSeconds: Number(clock.nowAt().toFixed(6))
+    });
     this.paused = true;
     this.resumeRequested = false;
     scheduler.stop();
     ossm.clearPendingStream('pause HereSphere');
     this.clearDelay();
+
+    if (initial) {
+      this.pendingReentry = null;
+      return;
+    }
+
+    if (!ui.parkOnPause.checked) {
+      this.pendingReentry = null;
+      log('HereSphere en pause : maintien de la position courante, sans auto-park.');
+      return;
+    }
+
+    this.pendingReentry = this.captureReentryTarget();
+    if (this.active && this.phase === 'reentry') this.cancelActiveTracking('nouvelle pause pendant la reprise douce');
+    if (this.active && this.phase === 'park') return;
     if (!armed || !ossm.connected || manualStopLatched) return;
+
     this.delayTimer = setTimeout(() => {
       this.delayTimer = null;
-      this.start();
+      this.startPark({ reason: 'pause HereSphere' });
     }, STREAM_PARK_DELAY_MS);
-    if (!initial) log(`Parking Streaming programmé après ${STREAM_PARK_DELAY_MS} ms de pause.`);
+    log(`Pause avec auto-park : retour bas programmé après ${STREAM_PARK_DELAY_MS} ms.`);
+  }
+
+  onVideoStopped({ wasArmed = false } = {}) {
+    flight.record('video_stop_received', {
+      wasArmed,
+      active: this.active,
+      phase: this.phase,
+      connected: ossm.connected,
+      videoSeconds: Number(clock.nowAt().toFixed(6))
+    });
+    this.paused = true;
+    this.resumeRequested = false;
+    this.pendingReentry = null;
+    scheduler.stop();
+    ossm.clearPendingStream('sortie vidéo HereSphere');
+    this.clearDelay();
+    if (this.active && this.phase === 'reentry') this.cancelActiveTracking('sortie vidéo pendant reprise douce');
+    if (this.active && this.phase === 'park') return;
+    if (!wasArmed || !ossm.connected || manualStopLatched) return;
+    this.startPark({ force: true, reason: 'sortie vidéo HereSphere' });
   }
 
   onPlay() {
-    flight.record('park_play_received', { active: this.active, armed, connected: ossm.connected, videoSeconds: Number(clock.nowAt().toFixed(6)) });
+    flight.record('park_play_received', {
+      active: this.active,
+      phase: this.phase,
+      armed,
+      connected: ossm.connected,
+      hasReentry: Boolean(this.pendingReentry),
+      videoSeconds: Number(clock.nowAt().toFixed(6))
+    });
     this.paused = false;
     this.clearDelay();
     if (!armed || manualStopLatched) return;
-    if (this.active) {
+
+    if (this.active && this.phase === 'park') {
       this.resumeRequested = true;
-      log('Lecture reprise pendant le parking : reprise du script à la fin du retour rétracté.', 'WARN');
+      log(this.pendingReentry
+        ? 'Lecture reprise pendant le parking : reprise douce dès que le bras est en bas.'
+        : 'Lecture reprise pendant le parking : reprise du script après le retour bas.', 'WARN');
+      return;
+    }
+
+    if (this.active && this.phase === 'reentry') return;
+    if (this.pendingReentry && ui.parkOnPause.checked) {
+      this.startGentleReentry();
       return;
     }
     this.resumeNow('reprise HereSphere');
   }
 
-  async start() {
-    if (!this.paused || this.active || !armed || !ossm.connected || manualStopLatched) return;
+  async startPark({ force = false, reason = 'parking Streaming' } = {}) {
+    if (this.active || !ossm.connected || manualStopLatched || (!armed && !force)) return;
     const token = ++this.runToken;
     this.active = true;
+    this.phase = 'park';
     this.resumeRequested = false;
     updateGlobalState();
     scheduler.stop();
     ossm.clearPendingStream('parking Streaming');
 
-    const logicalRetracted = 0;
-    const rawTarget = ui.reverseMode.checked ? 100 - logicalRetracted : logicalRetracted;
-    flight.record('park_start', { logicalTarget: logicalRetracted, rawTarget, durationMs: STREAM_PARK_DURATION_MS, reverse: ui.reverseMode.checked, videoSeconds: Number(clock.nowAt().toFixed(6)) });
-    log(`Parking Streaming : cible rétractée ${rawTarget}, durée ${STREAM_PARK_DURATION_MS} ms.`, 'WARN');
-    const result = await ossm.sendStreamPosition(rawTarget, STREAM_PARK_DURATION_MS, { kind: 'park' });
+    const rawTarget = STREAM_PARK_RAW_TARGET;
+    flight.record('park_start', {
+      rawTarget,
+      durationMs: STREAM_PARK_DURATION_MS,
+      reverse: ui.reverseMode.checked,
+      reason,
+      videoSeconds: Number(clock.nowAt().toFixed(6))
+    });
+    log(`Auto-park : cible bas du rail ${rawTarget}, durée ${STREAM_PARK_DURATION_MS} ms.`, 'WARN');
+    const result = await ossm.sendStreamPosition(rawTarget, STREAM_PARK_DURATION_MS, { kind: 'park', reason });
     if (token !== this.runToken) return;
     if (result.status !== 'ok') {
       this.active = false;
+      this.phase = '';
+      this.pendingReentry = null;
       updateGlobalState();
-      log('Parking Streaming non transmis ; la machine reste sans nouvelle commande.', 'ERR');
+      log('Auto-park non transmis ; la machine reste sans nouvelle commande et la reprise douce est annulée.', 'ERR');
       return;
     }
 
     this.parkUntilPerf = performance.now() + STREAM_PARK_DURATION_MS;
     this.clearFinish();
-    this.finishTimer = setTimeout(() => this.finish(token), STREAM_PARK_DURATION_MS + 20);
+    this.finishTimer = setTimeout(() => this.finishPark(token), STREAM_PARK_DURATION_MS + 20);
   }
 
-  finish(token = this.runToken) {
+  finishPark(token = this.runToken) {
     if (token !== this.runToken) return;
     this.clearFinish();
     this.active = false;
+    this.phase = '';
     this.parkUntilPerf = 0;
-    flight.record('park_finish', { resumeRequested: this.resumeRequested, paused: this.paused, videoSeconds: Number(clock.nowAt().toFixed(6)) });
+    flight.record('park_finish', {
+      resumeRequested: this.resumeRequested,
+      paused: this.paused,
+      hasReentry: Boolean(this.pendingReentry),
+      videoSeconds: Number(clock.nowAt().toFixed(6))
+    });
     updateGlobalState();
-    if (this.resumeRequested && !this.paused) this.resumeNow('parking Streaming');
+    if (!this.resumeRequested || this.paused) return;
+    if (this.pendingReentry && ui.parkOnPause.checked) this.startGentleReentry();
+    else this.resumeNow('parking Streaming');
+  }
+
+  async startGentleReentry() {
+    const target = this.pendingReentry;
+    if (!target || this.active || !armed || manualStopLatched || !ossm.connected || !clock.isPlaying()) return;
+    const durationMs = computeGentleReentryDurationMs(STREAM_PARK_RAW_TARGET, target.rawTarget, Number(ui.reentrySpeed.value));
+    if (durationMs <= 0) {
+      this.pendingReentry = null;
+      this.resumeNow('reprise douce inutile');
+      return;
+    }
+
+    const token = ++this.runToken;
+    this.active = true;
+    this.phase = 'reentry';
+    this.resumeRequested = false;
+    updateGlobalState();
+    scheduler.stop();
+    ossm.clearPendingStream('reprise douce');
+    flight.record('reentry_start', {
+      ...target,
+      durationMs,
+      speedPercentPerSecond: Number(ui.reentrySpeed.value),
+      videoSeconds: Number(clock.nowAt().toFixed(6))
+    });
+    log(`Reprise douce : déplacement vers ${Math.round(target.rawTarget)} en ${durationMs} ms ; le script attend.`, 'WARN');
+    const result = await ossm.sendStreamPosition(target.rawTarget, durationMs, {
+      kind: 'reentry',
+      sourceAt: target.sourceAt,
+      sourceIndex: target.sourceIndex
+    });
+    if (token !== this.runToken) return;
+    if (result.status !== 'ok') {
+      this.active = false;
+      this.phase = '';
+      this.pendingReentry = null;
+      updateGlobalState();
+      log('Reprise douce non transmise ; le script reste suspendu.', 'ERR');
+      return;
+    }
+
+    this.clearFinish();
+    this.finishTimer = setTimeout(() => this.finishGentleReentry(token), durationMs + 20);
+  }
+
+  finishGentleReentry(token = this.runToken) {
+    if (token !== this.runToken) return;
+    this.clearFinish();
+    this.active = false;
+    this.phase = '';
+    const target = this.pendingReentry;
+    this.pendingReentry = null;
+    flight.record('reentry_finish', {
+      target,
+      paused: this.paused,
+      videoSeconds: Number(clock.nowAt().toFixed(6))
+    });
+    updateGlobalState();
+    if (!this.paused) this.resumeNow('fin reprise douce');
   }
 
   resumeNow(reason) {
@@ -674,13 +879,19 @@ class StreamingParkController {
   onDisarm({ preserveActive = true } = {}) {
     this.clearDelay();
     this.resumeRequested = false;
+    this.pendingReentry = null;
     if (!preserveActive || !this.active) {
       this.runToken += 1;
       this.clearFinish();
       this.active = false;
+      this.phase = '';
       this.parkUntilPerf = 0;
     }
     updateGlobalState();
+  }
+
+  onPauseOptionChanged(enabled) {
+    if (!enabled) this.pendingReentry = null;
   }
 }
 
@@ -699,9 +910,10 @@ let autoLoadGeneration = 0;
 let lastAutoArmFailure = '';
 let hereSphereConnected = false;
 let hereSphereAutoConnectBusy = false;
-let hereSphereReconnectTimer = null;
 let manualHereSphereDisconnect = false;
 let lastHereSphereConnectError = '';
+let hereSphereSessionInvalidated = true;
+let lastTimestampRejection = '';
 
 const SCRIPT_FOLDER_STORAGE_KEY = 'ossm-heresphere-script-folder';
 const HERESPHERE_HOST_STORAGE_KEY = 'ossm-heresphere-last-host';
@@ -722,13 +934,19 @@ function loadRememberedPlaybackSettings() {
 function savePlaybackSettings() {
   rememberedPlaybackSettings = {
     simplified: Boolean(ui.simpleMode.checked),
-    reverse: Boolean(ui.reverseMode.checked)
+    reverse: Boolean(ui.reverseMode.checked),
+    parkOnPause: Boolean(ui.parkOnPause.checked),
+    reentrySpeed: clamp(Math.round(Number(ui.reentrySpeed.value) || 15), 10, 40)
   };
   localStorage.setItem(PLAYBACK_SETTINGS_STORAGE_KEY, JSON.stringify(rememberedPlaybackSettings));
 }
 
 ui.simpleMode.checked = rememberedPlaybackSettings.simplified === true;
 ui.reverseMode.checked = rememberedPlaybackSettings.reverse !== false;
+ui.parkOnPause.checked = rememberedPlaybackSettings.parkOnPause === true;
+ui.reentrySpeed.value = String(clamp(Math.round(Number(rememberedPlaybackSettings.reentrySpeed) || 15), 10, 40));
+ui.reentrySpeedValue.textContent = `${ui.reentrySpeed.value} %/s`;
+ui.reentrySpeed.disabled = !ui.parkOnPause.checked;
 
 function loadRememberedMotorSettings() {
   try {
@@ -739,20 +957,34 @@ function loadRememberedMotorSettings() {
   }
 }
 
+function currentDepthRange() {
+  return computeFirmwareDepthRange(Number(ui.minDepth.value), Number(ui.maxDepth.value));
+}
+
 function saveMotorSettings() {
-  rememberedMotorSettings = Object.fromEntries(
-    ['speed', 'stroke', 'depth', 'sensation', 'buffer', 'offset'].map((name) => [name, Number(ui[name].value)])
-  );
+  const range = currentDepthRange();
+  rememberedMotorSettings = {
+    speed: Number(ui.speed.value),
+    stroke: range.stroke,
+    depth: range.depth,
+    sensation: Number(ui.sensation.value),
+    buffer: Number(ui.buffer.value),
+    offset: Number(ui.offset.value)
+  };
   localStorage.setItem(MOTOR_SETTINGS_STORAGE_KEY, JSON.stringify(rememberedMotorSettings));
 }
 
 async function applyRememberedMotorSettings() {
-  for (const name of ['speed', 'stroke', 'depth', 'sensation', 'buffer']) {
+  for (const name of ['speed', 'sensation', 'buffer']) {
     const value = Number(rememberedMotorSettings[name]);
     if (!Number.isFinite(value)) continue;
     const transmitted = name === 'buffer' ? value / 2 : value;
     await ossm.setParameter(name, transmitted);
   }
+  const depth = Number(rememberedMotorSettings.depth);
+  const stroke = Number(rememberedMotorSettings.stroke);
+  if (Number.isFinite(depth)) await ossm.setParameter('depth', clamp(Math.round(depth), 0, 100));
+  if (Number.isFinite(stroke)) await ossm.setParameter('stroke', clamp(Math.round(stroke), 0, 100));
 }
 
 function videoKey(timestamp) {
@@ -769,6 +1001,9 @@ function updateGlobalState() {
   if (manualStopLatched) {
     ui.globalState.textContent = t('state.manualStop');
     ui.globalState.className = 'pill bad';
+  } else if (streamPark.active && streamPark.phase === 'reentry') {
+    ui.globalState.textContent = t('state.reentry');
+    ui.globalState.className = 'pill warn';
   } else if (streamPark.active) {
     ui.globalState.textContent = t('state.parking');
     ui.globalState.className = 'pill warn';
@@ -899,6 +1134,7 @@ function canArm() {
   if (!ossm.connected) throw new Error('OSSM non connecté.');
   if (!parsedScript) throw new Error('Aucun funscript chargé.');
   if (!clock.timestamp) throw new Error('Aucun timestamp HereSphere reçu.');
+  if (!clock.isReady()) throw new Error('Validation de la nouvelle session HereSphere en cours.');
   if (clock.ageMs() > STALE_TIMESTAMP_MS) throw new Error('Timestamps HereSphere périmés.');
   if (Math.abs(clock.speed() - 1) > 0.001) throw new Error('Cette version accepte uniquement une lecture HereSphere à 1,000×.');
 }
@@ -925,7 +1161,26 @@ function updateSlider(name, value, transmit = true) {
   ossm.setParameter(name, transmitted).catch((error) => log(error.message, 'ERR'));
 }
 
-for (const name of ['speed', 'stroke', 'depth', 'sensation', 'buffer', 'offset']) {
+function updateDepthRangeUi(transmit = false, changed = '') {
+  let min = clamp(Math.round(Number(ui.minDepth.value) || 0), 0, 100);
+  let max = clamp(Math.round(Number(ui.maxDepth.value) || 0), 0, 100);
+  if (min > max) {
+    if (changed === 'minDepth') max = min;
+    else min = max;
+  }
+  ui.minDepth.value = String(min);
+  ui.maxDepth.value = String(max);
+  ui.minDepthValue.textContent = `${min}%`;
+  ui.maxDepthValue.textContent = `${max}%`;
+  ui.effectiveRange.textContent = `${min}% – ${max}%`;
+  if (!transmit || !ossm.connected) return;
+  const range = computeFirmwareDepthRange(min, max);
+  ossm.setParameter('depth', range.depth)
+    .then(() => ossm.setParameter('stroke', range.stroke))
+    .catch((error) => log(error.message, 'ERR'));
+}
+
+for (const name of ['speed', 'sensation', 'buffer', 'offset']) {
   const remembered = Number(rememberedMotorSettings[name]);
   if (Number.isFinite(remembered)) ui[name].value = String(remembered);
   ui[name].addEventListener('input', () => updateSlider(name, Number(ui[name].value), false));
@@ -934,6 +1189,21 @@ for (const name of ['speed', 'stroke', 'depth', 'sensation', 'buffer', 'offset']
     saveMotorSettings();
   });
   updateSlider(name, Number(ui[name].value), false);
+}
+
+if (Number.isFinite(Number(rememberedMotorSettings.depth)) && Number.isFinite(Number(rememberedMotorSettings.stroke))) {
+  const max = clamp(Math.round(Number(rememberedMotorSettings.depth)), 0, 100);
+  const stroke = clamp(Math.round(Number(rememberedMotorSettings.stroke)), 0, 100);
+  ui.maxDepth.value = String(max);
+  ui.minDepth.value = String(Math.max(0, max - stroke));
+}
+updateDepthRangeUi(false);
+for (const name of ['minDepth', 'maxDepth']) {
+  ui[name].addEventListener('input', () => updateDepthRangeUi(false, name));
+  ui[name].addEventListener('change', () => {
+    updateDepthRangeUi(true, name);
+    saveMotorSettings();
+  });
 }
 
 ui.simpleMode.addEventListener('change', () => {
@@ -946,6 +1216,22 @@ ui.reverseMode.addEventListener('change', () => {
   savePlaybackSettings();
   disarm('changement du sens Reverse');
   tryAutomaticArm('changement Reverse');
+});
+
+ui.parkOnPause.addEventListener('change', () => {
+  ui.reentrySpeed.disabled = !ui.parkOnPause.checked;
+  streamPark.onPauseOptionChanged(ui.parkOnPause.checked);
+  savePlaybackSettings();
+  log(ui.parkOnPause.checked ? 'Auto-park à la pause avec reprise douce activé.' : 'Pause normale : maintien de position activé.');
+});
+ui.reentrySpeed.addEventListener('input', () => {
+  const value = clamp(Math.round(Number(ui.reentrySpeed.value) || 15), 10, 40);
+  ui.reentrySpeed.value = String(value);
+  ui.reentrySpeedValue.textContent = `${value} %/s`;
+});
+ui.reentrySpeed.addEventListener('change', () => {
+  ui.reentrySpeed.dispatchEvent(new Event('input'));
+  savePlaybackSettings();
 });
 
 ui.scriptFile.addEventListener('change', async () => {
@@ -992,70 +1278,94 @@ ui.refreshScriptFolder.addEventListener('click', async () => {
   }
 });
 
-function clearHereSphereReconnectTimer() {
-  if (!hereSphereReconnectTimer) return;
-  clearTimeout(hereSphereReconnectTimer);
-  hereSphereReconnectTimer = null;
+function handleHereSphereVideoCleared(timestamp) {
+  const hadVideo = Boolean(currentVideoKey);
+  if (!hadVideo) {
+    ui.videoPath.textContent = '—';
+    ui.playerState.textContent = t('player.stopped');
+    ui.playbackSpeed.textContent = '0.000×';
+    return;
+  }
+
+  const previousVideo = currentVideoKey;
+  const wasArmed = armed;
+  armed = false;
+  scheduler.stop();
+  ossm.clearPendingStream('sortie vidéo HereSphere');
+  streamPark.onVideoStopped({ wasArmed });
+  currentVideoKey = '';
+  autoLoadGeneration += 1;
+  clearLoadedScript(t('script.none'));
+  clock.reset();
+  lastTimestampRejection = '';
+  ui.clockCorrection.textContent = '—';
+  ui.videoPath.textContent = '—';
+  ui.playerState.textContent = t('player.stopped');
+  ui.playbackSpeed.textContent = '0.000×';
+  updateGlobalState();
+  flight.record('heresphere_video_cleared', { previousVideo, wasArmed, timestamp });
+  log(`HereSphere : vidéo fermée (${previousVideo}). Auto-park vers le bas${wasArmed ? ' déclenché' : ' non nécessaire'}.`, 'WARN');
 }
 
-function scheduleHereSphereReconnect() {
-  if (manualHereSphereDisconnect || hereSphereConnected || hereSphereReconnectTimer) return;
-  hereSphereReconnectTimer = setTimeout(() => {
-    hereSphereReconnectTimer = null;
-    autoConnectHereSphere('reconnexion automatique');
-  }, HERESPHERE_RECONNECT_MS);
+function invalidateHereSphereSession(reason = 'HereSphere indisponible') {
+  if (hereSphereSessionInvalidated) return;
+  hereSphereSessionInvalidated = true;
+  disarm(reason);
+  clock.reset();
+  lastTimestampRejection = '';
+  ui.clockCorrection.textContent = '—';
 }
 
-async function autoConnectHereSphere(reason = 'démarrage') {
-  if (manualHereSphereDisconnect || hereSphereConnected || hereSphereAutoConnectBusy) return;
+async function autoConnectHereSphere(reason = 'démarrage', { force = false } = {}) {
+  if ((manualHereSphereDisconnect && !force) || hereSphereAutoConnectBusy) return;
   hereSphereAutoConnectBusy = true;
-  clearHereSphereReconnectTimer();
+  if (force) manualHereSphereDisconnect = false;
   setBadge(ui.hsBadge, t('hs.searching'), 'warn');
   ui.hsHost.value = t('hs.searching');
   try {
     const preferredHost = localStorage.getItem(HERESPHERE_HOST_STORAGE_KEY) || '';
-    const result = await window.desktopBridge.hereSphere.autoConnect({ preferredHost });
+    const result = await window.desktopBridge.hereSphere.autoConnect({ preferredHost, force });
     ui.hsHost.value = result.host;
     localStorage.setItem(HERESPHERE_HOST_STORAGE_KEY, result.host);
     lastHereSphereConnectError = '';
-    log(`HereSphere trouvé automatiquement à ${result.host}:${result.port} (${reason}).`);
+    log(`Session HereSphere ouverte vers ${result.host}:${result.port} (${reason}).`);
   } catch (error) {
     ui.hsHost.value = localStorage.getItem(HERESPHERE_HOST_STORAGE_KEY) || 'Non détecté';
     if (lastHereSphereConnectError !== error.message) {
       log(`Recherche HereSphere : ${error.message}`, 'WARN');
       lastHereSphereConnectError = error.message;
     }
-    scheduleHereSphereReconnect();
   } finally {
     hereSphereAutoConnectBusy = false;
   }
 }
 
 ui.hsConnect.addEventListener('click', () => {
-  manualHereSphereDisconnect = false;
-  autoConnectHereSphere('commande utilisateur');
+  autoConnectHereSphere('commande utilisateur', { force: true });
 });
 ui.hsDisconnect.addEventListener('click', () => {
   manualHereSphereDisconnect = true;
-  clearHereSphereReconnectTimer();
+  invalidateHereSphereSession('déconnexion HereSphere demandée');
   window.desktopBridge.hereSphere.disconnect();
 });
 
 window.desktopBridge.hereSphere.onStatus((status) => {
-  const tone = status.state === 'connected' ? 'good' : ['connecting', 'discovering'].includes(status.state) ? 'warn' : status.state === 'error' ? 'bad' : 'neutral';
+  const waitingStates = ['connecting', 'discovering', 'awaiting-data', 'reconnecting'];
+  const tone = status.state === 'connected' ? 'good' : waitingStates.includes(status.state) ? 'warn' : status.state === 'error' ? 'bad' : 'neutral';
   setBadge(ui.hsBadge, status.message || status.state, tone);
   if (status.host) {
     ui.hsHost.value = status.host;
     if (status.state === 'connected') localStorage.setItem(HERESPHERE_HOST_STORAGE_KEY, status.host);
   }
+
   hereSphereConnected = status.state === 'connected';
-  if (hereSphereConnected || ['connecting', 'discovering'].includes(status.state)) {
-    clearHereSphereReconnectTimer();
+  if (hereSphereConnected) {
+    hereSphereSessionInvalidated = false;
     lastHereSphereConnectError = '';
-  } else {
-    disarm('HereSphere indisponible');
-    if (!['connecting', 'discovering'].includes(status.state)) scheduleHereSphereReconnect();
+    return;
   }
+
+  if (status.state !== 'error') invalidateHereSphereSession('HereSphere indisponible');
 });
 window.desktopBridge.hereSphere.onLog((message) => log(message));
 window.desktopBridge.hereSphere.onTimestamp((timestamp) => {
@@ -1072,6 +1382,12 @@ window.desktopBridge.hereSphere.onTimestamp((timestamp) => {
     identifier: timestamp?.identifier || null,
     keys: Object.keys(timestamp || {})
   });
+
+  if (isHereSphereVideoCleared(timestamp)) {
+    handleHereSphereVideoCleared(timestamp);
+    return;
+  }
+
   const update = clock.update(timestamp, key);
   flight.record('clock_update', {
     videoKey: key,
@@ -1079,8 +1395,21 @@ window.desktopBridge.hereSphere.onTimestamp((timestamp) => {
     estimatedSeconds: Number(clock.nowAt().toFixed(6)),
     ageMs: Number(clock.ageMs().toFixed(3)),
     playing: clock.isPlaying(),
+    ready: clock.isReady(),
     speed: clock.speed()
   });
+
+  if (!update.accepted) {
+    if (update.seekCandidate && parsedScript) scheduler.suspendForClockCandidate();
+    const rejection = update.invalid ? `invalide:${update.reason}` : 'saut à confirmer';
+    if (lastTimestampRejection !== rejection) {
+      log(`Timestamp HereSphere mis en quarantaine (${rejection}).`, 'WARN');
+      lastTimestampRejection = rejection;
+    }
+    return;
+  }
+
+  lastTimestampRejection = '';
   ui.clockCorrection.textContent = `${update.correctionMs >= 0 ? '+' : ''}${update.correctionMs.toFixed(1)} ms`;
 
   if (key && key !== previousVideoKey) {
@@ -1094,8 +1423,8 @@ window.desktopBridge.hereSphere.onTimestamp((timestamp) => {
     log(`Vitesse HereSphere ${clock.speed()}× non prise en charge.`, 'WARN');
   }
 
-  if (update.seekCandidate && parsedScript) scheduler.suspendForClockCandidate();
   if (update.seekDetected && parsedScript) scheduler.settleAfterSeek(clock.nowAt());
+  else if (update.candidateRejected && parsedScript) scheduler.resumeAfterClockCandidate();
 
   if (update.stateChanged) {
     if (clock.isPlaying()) {
@@ -1103,14 +1432,16 @@ window.desktopBridge.hereSphere.onTimestamp((timestamp) => {
       log('HereSphere : lecture.');
     } else {
       streamPark.onPause();
-      log('HereSphere : pause / arrêt.');
+      log('HereSphere : pause.');
     }
   }
 
   ui.videoPath.textContent = key || '—';
   ui.playerState.textContent = clock.isPlaying() ? t('player.playing') : t('player.paused', { state: timestamp.playerState });
   ui.playbackSpeed.textContent = `${clock.speed().toFixed(3)}×`;
-  if (!armed && parsedScript && loadedVideoKey === currentVideoKey) tryAutomaticArm('timestamp HereSphere reçu');
+  if (!armed && parsedScript && loadedVideoKey === currentVideoKey) {
+    tryAutomaticArm(update.becameReady ? 'session HereSphere validée' : 'timestamp HereSphere reçu');
+  }
 });
 
 ui.ossmConnect.addEventListener('click', async () => {
@@ -1239,7 +1570,6 @@ window.addEventListener('beforeunload', () => {
   flight.flush();
   window.desktopBridge.flight.flush().catch(() => {});
   manualHereSphereDisconnect = true;
-  clearHereSphereReconnectTimer();
   disarm('fermeture application');
   window.desktopBridge.hereSphere.disconnect();
   if (ossm.connected) ossm.disconnect({ silent: true });
@@ -1280,9 +1610,9 @@ async function initializeAboutDialog() {
   ui.aboutButton.addEventListener('click', async () => {
     try {
       const info = await window.desktopBridge.app.info();
-      ui.aboutVersion.textContent = info?.version || '0.1.8';
+      ui.aboutVersion.textContent = info?.version || '0.1.9';
     } catch {
-      ui.aboutVersion.textContent = '0.1.8';
+      ui.aboutVersion.textContent = '0.1.9';
     }
     ui.aboutDialog.showModal();
   });
