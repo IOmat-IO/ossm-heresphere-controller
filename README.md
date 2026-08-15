@@ -61,13 +61,18 @@ On first launch, select French, English, Spanish, or Brazilian Portuguese. The c
 
 Start HereSphere and make sure the headset or playback device is on the same local network as the PC.
 
-In HereSphere, enable the timestamp server before trying to connect:
+In HereSphere, the built-in **Timestamp Server** must be enabled before the controller can receive playback information.
 
-```text
-User Settings > Timestamp Server > ON
-```
+1. Open **User Settings** in HereSphere.
+2. Find **Timestamp Server**.
+3. Set **Timestamp Server** to **ON**.
+4. Keep the default TCP port **23554**.
+5. Load a video in HereSphere.
+6. Return to OSSM HereSphere Controller. Detection should happen automatically; otherwise click **Search now**.
 
-The controller expects the standard TCP timestamp port `23554`. If HereSphere was already running with the server enabled but detection fails, toggle the Timestamp Server OFF and ON once, then use **Search now** in the controller.
+If HereSphere is not detected even though the Timestamp Server is already enabled, toggle it **OFF**, then **ON** again, and click **Search now**. If necessary, completely restart HereSphere and retry.
+
+For the Windows/PCVR version of HereSphere, HereSphere and the controller may run on the same PC. For a standalone headset, the headset and PC must be reachable on the same local network. Windows Firewall, VPNs, guest Wi-Fi, or client isolation can prevent detection.
 
 The application automatically searches for HereSphere on TCP port `23554`. The last detected address is tried first on future launches. The detected IP address is visible under:
 
